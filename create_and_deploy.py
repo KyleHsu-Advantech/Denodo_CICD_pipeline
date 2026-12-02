@@ -1327,8 +1327,8 @@ def main():
     elif args.vql_base64 not in placeholder:
         vql_b64 = args.vql_base64
     else:
-        fail("stage=%s 需要 --components、--vql-file 或 --vql-base64 其一"
-             % args.stage)
+        fail("stage=%s 需要 components（要過版的 view，例如 admin.rv_scheduler_job_result）。"
+             "測試時也可改用 descResponseFile、vqlFile 或 vqlContentBase64" % args.stage)
 
     # properties 來源，依序：--properties-file > --properties-base64 > DESC 回應
     if args.properties_file not in placeholder:

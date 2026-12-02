@@ -25,12 +25,17 @@ parameters:
     type: string
     default: '-'
 
-  # DESC API 的完整網址（不含查詢參數）。目前為測試環境，正式 API 上線後改這裡。
+  # DESC API 的完整網址（不含查詢參數）。
+  # 受 Denodo 權限卡控，DESC API 只存在 Denodo 測試環境、發布在 APIM 測試環境，
+  # token 另向 descLoginUrl（APIM 測試環境的 user API）取得，與 SM（正式）分開。
   # 匯出選項（含相依、跨 database、不產生 DROP、CREATE OR REPLACE）由 DESC API 端固定，
   # 腳本會呼叫兩次：in_include_properties=yes 取得 VQL、=no 取得 DEV 的值。
   - name: descApiUrl
     type: string
     default: 'https://ebizapis.advantech.com/pool-test/DenodoAfaDeploy/views/descvqlbatch'
+  - name: descLoginUrl
+    type: string
+    default: 'https://ebizapis.advantech.com/user-test/api/user/login'
 
   # 模擬用：填 repo 內存放的 DESC 回傳檔路徑（例如 vql/desc_response.json）。
   # 指定後不呼叫 APIM，改讀這個檔案，其餘流程完全相同；
@@ -60,6 +65,12 @@ parameters:
   - name: revisionName
     type: string
     default: '-'
+  # 申請人（例如 josh.lin），stage=revision / validate / deploy 必填。
+  # 寫入 revision、驗證與部署的 description，SM 畫面的 Description 欄即顯示申請人。
+  - name: requester
+    type: string
+    default: '-'
+  # 選填，附加在申請人之後：description = 「申請人 - 說明」
   - name: revisionDescription
     type: string
     default: '-'
@@ -150,6 +161,7 @@ steps:
       echo "environment = ${{ parameters.environment }}"
       echo "clusterId   = ${{ parameters.clusterId }}"
       echo "revisionName = ${{ parameters.revisionName }}"
+      echo "requester   = ${{ parameters.requester }}"
       echo "vqlFile     = ${{ parameters.vqlFile }}"
       echo "vql base64 長度 = ${#VQL_B64}"
     displayName: 記錄輸入參數
@@ -167,12 +179,14 @@ steps:
         --stage "${{ parameters.stage }}"
         --components "${{ parameters.components }}"
         --desc-api-url "${{ parameters.descApiUrl }}"
+        --desc-login-url "${{ parameters.descLoginUrl }}"
         --desc-response-file "${{ parameters.descResponseFile }}"
         --desc-literal-response-file "${{ parameters.descLiteralResponseFile }}"
         --environment "${{ parameters.environment }}"
         --cluster-id "${{ parameters.clusterId }}"
         --name "${{ parameters.revisionName }}"
         --description "${{ parameters.revisionDescription }}"
+        --requester "${{ parameters.requester }}"
         --vql-file "${{ parameters.vqlFile }}"
         --properties-file "${{ parameters.propertiesFile }}"
         --vql-base64 "${{ parameters.vqlContentBase64 }}"
@@ -187,6 +201,11 @@ steps:
       APIM_SUBSCRIPTION_KEY: $(apimSubscriptionKey)
       APIM_LOGIN_EMAIL: $(apimLoginEmail)
       APIM_LOGIN_PASSWORD: $(apimLoginPassword)
+      # DESC API 用的 APIM 測試環境憑證（variable group 內設為 secret）。
+      # 未加入的變數沿用上面 SM 的值。
+      DESC_SUBSCRIPTION_KEY: $(descSubscriptionKey)
+      DESC_LOGIN_EMAIL: $(descLoginEmail)
+      DESC_LOGIN_PASSWORD: $(descLoginPassword)
 
   # 輸出結果供呼叫端取用。即使前一步失敗也執行，
   # 讓 bot 能從 timeline API 取回驗證摘要呈現給使用者。

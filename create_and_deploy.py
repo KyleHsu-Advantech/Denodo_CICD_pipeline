@@ -98,7 +98,8 @@ DEFAULT_DESC_OPTIONS = {
 SM_PREFIX = "/pool/DenodoSolutionManager"
 
 # DESC API（APIM 上的 Denodo REST web service descvqlbatch）。
-# 目前為測試環境；正式 API 上線後以 pipeline 參數 descApiUrl 替換即可。
+# 受 Denodo 權限卡控，DESC API 只存在 Denodo 測試環境、發布在 APIM 測試環境，不會上正式；
+# 過版一律從測試環境取 VQL，再經 SM 部署到目標環境。
 DEFAULT_DESC_API_URL = ("https://ebizapis.advantech.com/pool-test/DenodoAfaDeploy"
                         "/views/descvqlbatch")
 
@@ -1187,7 +1188,7 @@ def main():
     ap.add_argument("--desc-login-url", default=DEFAULT_DESC_LOGIN_URL,
                     help="DESC API 所在 APIM 環境（測試）的登入端點")
     ap.add_argument("--desc-api-url", default=DEFAULT_DESC_API_URL,
-                    help="DESC API 的完整網址（不含查詢參數）。預設為測試環境，正式上線後替換")
+                    help="DESC API 的完整網址（不含查詢參數）。固定為 APIM 測試環境")
     ap.add_argument("--desc-response-file", default="",
                     help="模擬用：repo 內存放的 DESC 回傳檔（JSON）。指定後不呼叫 "
                          "APIM，改讀此檔，其餘流程相同。--components 可省略，"

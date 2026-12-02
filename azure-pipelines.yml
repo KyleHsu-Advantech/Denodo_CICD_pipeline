@@ -17,34 +17,25 @@ parameters:
       - deploy
 
   # 要過版的 view 清單，逗號分隔，須帶 database 前綴，
-  # 例如 admin.rv_scheduler_job_result,sap.rv_aclmes_asplus_warr_expiring
+  # 例如 admin.rv_scheduler_job_result,admin.PRD_user_list
+  # 名稱照實際大小寫填寫，不用加引號：含大寫的名稱腳本會自動加上雙引號再送給 DESC API。
   # 指定後會呼叫 APIM 上的 DESC API 取得展開相依後的完整 VQL。
-  # 填 - 時改讀 vqlFile。
+  # 填 - 時改讀 descResponseFile 或 vqlFile。
   - name: components
     type: string
     default: '-'
 
-  # DESC VQL 的匯出選項，格式 key=value,key2=value2。
-  # 留空使用預設：
-  #   includeDependencies=yes                        一併匯出相依物件
-  #   include_dependencies_from_all_databases=yes    跨 database 相依一併納入
-  #   dropElements=no                                不產生 DROP 語句
-  #   replaceExistingElements=yes                    產生 CREATE OR REPLACE
-  # 其他可用：includeStatistics、format_vql、
-  #           includeEnvSpecificElements、includeNonEnvSpecificElements
-  - name: descOptions
+  # DESC API 的完整網址（不含查詢參數）。目前為測試環境，正式 API 上線後改這裡。
+  # 匯出選項（含相依、跨 database、不產生 DROP、CREATE OR REPLACE）由 DESC API 端固定，
+  # 腳本會呼叫兩次：in_include_properties=yes 取得 VQL、=no 取得 DEV 的值。
+  - name: descApiUrl
     type: string
-    default: '-'
-
-  # APIM 上 DESC API 的路徑，接在 SM 前綴之後
-  - name: descApiPath
-    type: string
-    default: '/descVql'
+    default: 'https://ebizapis.advantech.com/pool-test/DenodoAfaDeploy/views/descvqlbatch'
 
   # 模擬用：填 repo 內存放的 DESC 回傳檔路徑（例如 vql/desc_response.json）。
   # 指定後不呼叫 APIM，改讀這個檔案，其餘流程完全相同；
   # components 可維持 -，會由檔內的 requested_name 取得。
-  # DESC API 上線後留 - 即可。
+  # 呼叫真正的 DESC API 時留 - 即可。
   - name: descResponseFile
     type: string
     default: '-'
@@ -175,10 +166,9 @@ steps:
       arguments: >-
         --stage "${{ parameters.stage }}"
         --components "${{ parameters.components }}"
-        --desc-api-path "${{ parameters.descApiPath }}"
+        --desc-api-url "${{ parameters.descApiUrl }}"
         --desc-response-file "${{ parameters.descResponseFile }}"
         --desc-literal-response-file "${{ parameters.descLiteralResponseFile }}"
-        --desc-options "${{ parameters.descOptions }}"
         --environment "${{ parameters.environment }}"
         --cluster-id "${{ parameters.clusterId }}"
         --name "${{ parameters.revisionName }}"

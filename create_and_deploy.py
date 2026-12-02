@@ -52,6 +52,25 @@ LOGIN_PASSWORD = os.environ.get("APIM_LOGIN_PASSWORD", "")
 
 LOGIN_PATH = "/user/api/user/login"
 
+
+def _env(name):
+    """讀取環境變數；ADO 對不存在的變數會留下 "$(name)" 字面值，視同未設定。"""
+    v = os.environ.get(name, "").strip()
+    return "" if v.startswith("$(") else v
+
+
+# DESC API 的認證。
+# 受 Denodo 權限卡控，DESC API 只存在 Denodo 測試環境，發布在 APIM 測試環境，
+# 因此要向 APIM 測試環境的 user API 另取 token，與 SM（正式）分開。
+#   登入端點     預設 DEFAULT_DESC_LOGIN_URL，可用 --desc-login-url 覆寫
+#   DESC_SUBSCRIPTION_KEY                     APIM 測試環境的 subscription key
+#   DESC_LOGIN_EMAIL / DESC_LOGIN_PASSWORD    APIM 測試環境的登入帳密
+# 未設定的項目沿用 SM 的值。
+DEFAULT_DESC_LOGIN_URL = "https://ebizapis.advantech.com/user-test/api/user/login"
+DESC_SUB_KEY = _env("DESC_SUBSCRIPTION_KEY") or SUB_KEY
+DESC_LOGIN_EMAIL = _env("DESC_LOGIN_EMAIL") or LOGIN_EMAIL
+DESC_LOGIN_PASSWORD = _env("DESC_LOGIN_PASSWORD") or LOGIN_PASSWORD
+
 # DESC API 端執行 DESC VQL 時採用的選項（由 API 固定，pipeline 只切換 includeProperties）。
 # 這裡列出作為檢核依據：輸出若與這些選項不符（例如出現 DROP），會發出警告。
 #   includeDependencies
@@ -188,21 +207,31 @@ def read_as_base64(path, label):
 
 # ---------------------------------------------------------------- 0. 取得 token
 
-def get_token():
-    """向 APIM 換取 JWT。token 有效期有限，每次 pipeline 執行都重新取得。"""
-    global _token
+def get_token(url=None, email=None, password=None, sub_key=None, label="user"):
+    """向 APIM 換取 JWT。token 有效期有限，每次 pipeline 執行都重新取得。
 
-    url = BASE_URL + LOGIN_PATH
-    log("取得 user token：POST %s" % url)
-    log("  帳號：%s" % LOGIN_EMAIL)
+    不帶參數時取得 SM（APIM 正式環境）用的 token 並存入 _token；
+    DESC API（APIM 測試環境）以參數指定登入端點與帳密，見 desc_headers()。
+    """
+    global _token
+    is_default = url is None
+    url = url or (BASE_URL + LOGIN_PATH)
+    email = email or LOGIN_EMAIL
+    password = password or LOGIN_PASSWORD
+    sub_key = sub_key or SUB_KEY
+
+    log("取得 %s token：POST %s" % (label, url))
+    log("  帳號：%s" % email)
+    log("  subscription key：%s" % _mask(sub_key, 6))
 
     try:
         resp = requests.post(
             url,
-            json={"email": LOGIN_EMAIL, "password": LOGIN_PASSWORD},
+            json={"email": email, "password": password},
             headers={
                 "Content-Type": "application/json",
-                "Ocp-Apim-Subscription-Key": SUB_KEY,
+                "Cache-Control": "no-cache",
+                "Ocp-Apim-Subscription-Key": sub_key,
             },
             timeout=TIMEOUT,
         )
@@ -227,9 +256,29 @@ def get_token():
         fail("登入回應中沒有 token 欄位：%s"
              % json.dumps(data, ensure_ascii=False)[:500])
 
-    _token = token
+    if is_default:
+        _token = token
     log("已取得 token：%s（長度 %d）" % (_mask(token, 12), len(token)))
     return token
+
+
+_desc_auth = None
+_desc_login_url = DEFAULT_DESC_LOGIN_URL
+
+
+def desc_headers():
+    """DESC API 用的 header：向 APIM 測試環境另取的 token（第一次呼叫 DESC 時取得）。"""
+    global _desc_auth
+    if _desc_auth is None:
+        log("")
+        token = get_token(_desc_login_url, DESC_LOGIN_EMAIL, DESC_LOGIN_PASSWORD,
+                          DESC_SUB_KEY, label="DESC API（APIM 測試環境）")
+        _desc_auth = {"Accept": "application/json",
+                      "Cache-Control": "no-cache",
+                      "Ocp-Apim-Subscription-Key": DESC_SUB_KEY,
+                      "Authorization": "Bearer %s" % token}
+    return dict(_desc_auth)
+
 
 
 def _headers(json_body=True):
@@ -243,7 +292,7 @@ def _headers(json_body=True):
     return h
 
 
-def _request(method, path, allow_404=False, url=None, **kwargs):
+def _request(method, path, allow_404=False, url=None, headers=None, **kwargs):
     """對 APIM 發出請求，失敗時印出完整回應以利除錯。
 
     path 接在 SM 前綴之後；url 有值時直接使用完整網址（DESC API 不在 SM 之下）。
@@ -256,7 +305,7 @@ def _request(method, path, allow_404=False, url=None, **kwargs):
     try:
         resp = requests.request(
             method, url,
-            headers=_headers(json_body="json" in kwargs),
+            headers=headers or _headers(json_body="json" in kwargs),
             timeout=TIMEOUT,
             **kwargs
         )
@@ -277,7 +326,13 @@ def _request(method, path, allow_404=False, url=None, **kwargs):
         if resp.status_code == 401:
             log("提示：401 可能是 token 已過期，或 APIM 未將 Authorization 轉給後端。")
         elif resp.status_code == 403:
-            log("提示：403 可能是 subscription key 無效，或該帳號在 SM 權限不足。")
+            if "descvqlbatch" in url:
+                log("提示：403 代表 DESC API 不接受這組 token / subscription key。"
+                    "DESC API 在 APIM 測試環境，請確認 descLoginUrl 為測試環境的登入端點，"
+                    "variable group 的 descSubscriptionKey 與測試帳密正確，"
+                    "且該 subscription 已開放 DenodoAfaDeploy。")
+            else:
+                log("提示：403 可能是 subscription key 無效，或該帳號在 SM 權限不足。")
         elif resp.status_code == 404:
             log("提示：404 請確認 APIM 上該 operation 的路徑定義。")
         elif resp.status_code == 413:
@@ -308,7 +363,7 @@ def call_desc_api(api_url, components, include_properties):
     ]
     query = "&".join("%s=%s" % (k, urllib.parse.quote(v, safe=",")) for k, v in params)
     url = "%s%s%s" % (api_url, "&" if "?" in api_url else "?", query)
-    resp = _request("GET", None, url=url)
+    resp = _request("GET", None, url=url, headers=desc_headers())
     return resp.text, resp.headers.get("Content-Type", "")
 
 
@@ -1121,11 +1176,16 @@ def main():
     ap.add_argument("--stage", default="environments", choices=STAGES,
                     help="執行到哪一階段為止，用於分段驗證")
     ap.add_argument("--name", default="", help="Revision 名稱")
-    ap.add_argument("--description", default="", help="Revision 說明")
+    ap.add_argument("--description", default="", help="Revision 說明，附加在申請人之後")
+    ap.add_argument("--requester", default="",
+                    help="申請人（例如 josh.lin）。stage=revision 以上必填，"
+                         "寫入 revision、驗證與部署的 description，供 SM 追查")
     ap.add_argument("--components", default="",
                     help="要過版的資料表清單，逗號分隔，須帶 database 前綴"
                          "（如 admin.rv_x,sap.rv_y）。"
                          "指定後會呼叫 DESC API 取得展開相依的完整 VQL")
+    ap.add_argument("--desc-login-url", default=DEFAULT_DESC_LOGIN_URL,
+                    help="DESC API 所在 APIM 環境（測試）的登入端點")
     ap.add_argument("--desc-api-url", default=DEFAULT_DESC_API_URL,
                     help="DESC API 的完整網址（不含查詢參數）。預設為測試環境，正式上線後替換")
     ap.add_argument("--desc-response-file", default="",
@@ -1219,6 +1279,17 @@ def main():
     # 階段 3：建立 revision
     placeholder = {"", "-"}
 
+    # 申請人寫進 revision / 驗證 / 部署的 description（SM 畫面的 Description 欄），
+    # 格式「申請人」或「申請人 - 說明」。先檢查，避免取完 VQL 才發現缺漏。
+    requester = "" if args.requester in placeholder else args.requester.strip()
+    if not requester:
+        fail("stage=%s 需要 --requester（申請人，例如 josh.lin），"
+             "會寫入 revision 的 description 以便追查" % args.stage)
+    extra = "" if args.description in placeholder else args.description.strip()
+    desc_text = "%s - %s" % (requester, extra) if extra else requester
+    log("")
+    log("申請人：%s（revision description = %s）" % (requester, desc_text))
+
     # VQL 來源，依序：DESC API > 檔案 > 直接傳入的 base64
     components = [c.strip() for c in args.components.split(",")
                   if c.strip() and c.strip() != "-"]
@@ -1238,6 +1309,9 @@ def main():
     if components:
         api_url = (DEFAULT_DESC_API_URL if args.desc_api_url in placeholder
                    else args.desc_api_url)
+        global _desc_login_url
+        _desc_login_url = (DEFAULT_DESC_LOGIN_URL if args.desc_login_url in placeholder
+                           else args.desc_login_url)
         vql_b64, desc_props_b64, parameterized = fetch_vql_from_api(
             components, api_url, dict(DEFAULT_DESC_OPTIONS),
             response_file=desc_file,
@@ -1290,10 +1364,7 @@ def main():
         if vql_after != vql_before:
             vql_b64 = base64.b64encode(vql_after.encode("utf-8")).decode("ascii")
 
-    revision_id = create_revision(
-        revision_name,
-        "" if args.description in placeholder else args.description,
-        vql_b64, props_b64)
+    revision_id = create_revision(revision_name, desc_text, vql_b64, props_b64)
     log("##vso[task.setvariable variable=revisionId]%s" % revision_id)
 
     if args.stage == "revision":
@@ -1302,7 +1373,6 @@ def main():
         return
 
     # 階段 4：驗證。失敗即中止，不往下部署。
-    desc_text = "" if args.description in placeholder else args.description
     ok, summary, detail = validate_revision(revision_id, environment_id, desc_text)
 
     # 輸出結構化結果，供呼叫端（bot）取用並呈現給使用者
@@ -1321,9 +1391,7 @@ def main():
         return
 
     # 階段 5、6：部署並等待完成
-    deployment_id = start_deployment(
-        [revision_id], environment_id,
-        "" if args.description in placeholder else args.description)
+    deployment_id = start_deployment([revision_id], environment_id, desc_text)
     log("##vso[task.setvariable variable=deploymentId]%s" % deployment_id)
 
     wait_for_deployment(deployment_id, args.timeout, args.interval)

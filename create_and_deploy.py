@@ -29,6 +29,7 @@
 
 import argparse
 import base64
+import urllib.parse
 import json
 import re
 import os
@@ -51,7 +52,8 @@ LOGIN_PASSWORD = os.environ.get("APIM_LOGIN_PASSWORD", "")
 
 LOGIN_PATH = "/user/api/user/login"
 
-# DESC VQL 的匯出選項，由 DESC API 轉交給 Denodo。
+# DESC API 端執行 DESC VQL 時採用的選項（由 API 固定，pipeline 只切換 includeProperties）。
+# 這裡列出作為檢核依據：輸出若與這些選項不符（例如出現 DROP），會發出警告。
 #   includeDependencies
 #       一併匯出被引用的物件，否則只會得到目標 view 本身。
 #   include_dependencies_from_all_databases
@@ -75,6 +77,11 @@ DEFAULT_DESC_OPTIONS = {
     "includeProperties": "yes",
 }
 SM_PREFIX = "/pool/DenodoSolutionManager"
+
+# DESC API（APIM 上的 Denodo REST web service descvqlbatch）。
+# 目前為測試環境；正式 API 上線後以 pipeline 參數 descApiUrl 替換即可。
+DEFAULT_DESC_API_URL = ("https://ebizapis.advantech.com/pool-test/DenodoAfaDeploy"
+                        "/views/descvqlbatch")
 
 TIMEOUT = 60
 
@@ -120,29 +127,31 @@ def _mask(s, keep=4):
     return s[:keep] + "*" * max(0, len(s) - keep)
 
 
-def parse_desc_options(raw):
-    """把 "key=value,key2=value2" 解析為 dict，並覆蓋預設值。
+_PLAIN_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
-    傳入空值或占位符時使用全部預設值。
-    """
-    options = dict(DEFAULT_DESC_OPTIONS)
-    if not raw or raw in ("", "-"):
-        return options
 
-    for item in raw.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        if "=" not in item:
-            fail("DESC 選項格式錯誤：%s（應為 key=value）" % item)
-        k, v = item.split("=", 1)
-        options[k.strip()] = v.strip()
-    return options
+def quote_identifier(part):
+    """Denodo 識別字：全小寫的一般名稱原樣使用，其餘（含大寫、特殊字元）加雙引號。
+    已帶引號者不變。例如 PRD_user_list -> "PRD_user_list"。"""
+    part = part.strip()
+    if part.startswith('"') and part.endswith('"') and len(part) >= 2:
+        return part
+    if _PLAIN_IDENT_RE.match(part):
+        return part
+    return '"%s"' % part.replace('"', '""')
+
+
+def desc_view_name(component):
+    """'admin.PRD_user_list' -> 'admin."PRD_user_list"'，讓使用者不必自己處理引號。"""
+    db, sep, view = component.strip().partition(".")
+    if not sep:
+        fail("view 名稱須帶 database 前綴（例如 admin.PRD_user_list）：%s" % component)
+    return "%s.%s" % (quote_identifier(db), quote_identifier(view))
 
 
 def build_desc_statement(components, options):
     """組出對應的 DESC VQL 語句，僅供記錄與對照，實際由 DESC API 執行。"""
-    items = ", ".join("VIEW %s" % c for c in components)
+    items = ", ".join("VIEW %s" % desc_view_name(c) for c in components)
     opts = ", ".join("'%s' = '%s'" % (k, v) for k, v in sorted(options.items()))
     return "DESC VQL LIST %s (%s)" % (items, opts)
 
@@ -234,13 +243,14 @@ def _headers(json_body=True):
     return h
 
 
-def _request(method, path, allow_404=False, **kwargs):
-    """對 SM API 發出請求，失敗時印出完整回應以利除錯。
+def _request(method, path, allow_404=False, url=None, **kwargs):
+    """對 APIM 發出請求，失敗時印出完整回應以利除錯。
 
+    path 接在 SM 前綴之後；url 有值時直接使用完整網址（DESC API 不在 SM 之下）。
     allow_404=True 時，404 不視為致命錯誤，回傳 None 由呼叫端決定如何處理。
     用於 APIM 上可能尚未發布的 operation。
     """
-    url = BASE_URL + SM_PREFIX + path
+    url = url or (BASE_URL + SM_PREFIX + path)
     log("%s %s" % (method, url))
 
     try:
@@ -272,14 +282,37 @@ def _request(method, path, allow_404=False, **kwargs):
             log("提示：404 請確認 APIM 上該 operation 的路徑定義。")
         elif resp.status_code == 413:
             log("提示：413 代表 body 超過 APIM 大小上限，VQL 內容過大。")
-        fail("API 呼叫失敗：%s %s" % (method, path))
+        fail("API 呼叫失敗：%s %s" % (method, url.split("?")[0]))
 
     return resp
 
 
 # ------------------------------------------------- 1. 由 DESC API 取得 VQL
 
-def fetch_vql_from_api(components, api_path, options,
+def call_desc_api(api_url, components, include_properties):
+    """呼叫 DESC API（GET），回傳 (body, content_type)。
+
+    格式與 APIM 上測通的請求相同：
+      <api_url>?in_view_names=admin.%22PRD_user_list%22&in_exclude_datasources=no
+               &in_include_properties=yes&$displayRESTfulReferences=false&$format=JSON
+    in_exclude_datasources 固定為 no：datasource 一律帶出，要不要建立由 createDatasources 決定。
+    參數值自行編碼，$ 開頭的 Denodo 參數名稱保持原樣。
+    """
+    names = ",".join(desc_view_name(c) for c in components)
+    params = [
+        ("in_view_names", names),
+        ("in_exclude_datasources", "no"),
+        ("in_include_properties", "yes" if include_properties else "no"),
+        ("$displayRESTfulReferences", "false"),
+        ("$format", "JSON"),
+    ]
+    query = "&".join("%s=%s" % (k, urllib.parse.quote(v, safe=",")) for k, v in params)
+    url = "%s%s%s" % (api_url, "&" if "?" in api_url else "?", query)
+    resp = _request("GET", None, url=url)
+    return resp.text, resp.headers.get("Content-Type", "")
+
+
+def fetch_vql_from_api(components, api_url, options,
                        response_file=None, create_datasources=None,
                        literal_response_file=None):
     """呼叫 APIM 上的 DESC API，取回展開相依後的完整 VQL。
@@ -327,9 +360,7 @@ def fetch_vql_from_api(components, api_path, options,
             fail("找不到 DESC 回傳檔：%s" % response_file)
         body, ctype = load_response_file(response_file), "application/json"
     else:
-        resp = _request("POST", api_path,
-                        json={"views": components, "options": options})
-        body, ctype = resp.text, resp.headers.get("Content-Type", "")
+        body, ctype = call_desc_api(api_url, components, include_properties=True)
 
     try:
         vql, desc = extract_vql(body, ctype, create_datasources=create_datasources)
@@ -337,7 +368,7 @@ def fetch_vql_from_api(components, api_path, options,
         fail("DESC 回應驗證未通過：%s" % exc)
     if desc and desc.parameterized and not desc.properties:
         desc.properties = _properties_from_literal_desc(
-            desc, components, api_path, options, response_file,
+            desc, components, api_url, response_file,
             literal_response_file, create_datasources)
         if desc.properties:
             desc.warnings = [w for w in desc.warnings
@@ -422,7 +453,7 @@ def fetch_vql_from_api(components, api_path, options,
     return encoded, props_b64, bool(desc and desc.parameterized)
 
 
-def _properties_from_literal_desc(desc, components, api_path, options,
+def _properties_from_literal_desc(desc, components, api_url,
                                   response_file, literal_response_file,
                                   create_datasources):
     """第二次 DESC（includeProperties=no），與參數化 VQL 比對後組出 properties 文字。
@@ -442,10 +473,7 @@ def _properties_from_literal_desc(desc, components, api_path, options,
             "（descLiteralResponseFile），無法推得 properties")
         return None
     else:
-        lit_options = dict(options, includeProperties="no")
-        resp = _request("POST", api_path,
-                        json={"views": components, "options": lit_options})
-        body, ctype = resp.text, resp.headers.get("Content-Type", "")
+        body, ctype = call_desc_api(api_url, components, include_properties=False)
 
     try:
         _, lit = extract_vql(body, ctype, create_datasources=create_datasources)
@@ -1098,11 +1126,8 @@ def main():
                     help="要過版的資料表清單，逗號分隔，須帶 database 前綴"
                          "（如 admin.rv_x,sap.rv_y）。"
                          "指定後會呼叫 DESC API 取得展開相依的完整 VQL")
-    ap.add_argument("--desc-options", default="",
-                    help="DESC VQL 匯出選項，格式 key=value,key2=value2。"
-                         "留空則使用預設值（見 DEFAULT_DESC_OPTIONS）")
-    ap.add_argument("--desc-api-path", default="/descVql",
-                    help="APIM 上 DESC API 的路徑（接在 SM 前綴之後）")
+    ap.add_argument("--desc-api-url", default=DEFAULT_DESC_API_URL,
+                    help="DESC API 的完整網址（不含查詢參數）。預設為測試環境，正式上線後替換")
     ap.add_argument("--desc-response-file", default="",
                     help="模擬用：repo 內存放的 DESC 回傳檔（JSON）。指定後不呼叫 "
                          "APIM，改讀此檔，其餘流程相同。--components 可省略，"
@@ -1211,9 +1236,10 @@ def main():
     desc_props_b64 = None   # DESC 回應一併帶回的 properties（參數化 VQL）
     parameterized = False   # VQL 是否為參數化格式（需要 properties）
     if components:
-        desc_options = parse_desc_options(args.desc_options)
+        api_url = (DEFAULT_DESC_API_URL if args.desc_api_url in placeholder
+                   else args.desc_api_url)
         vql_b64, desc_props_b64, parameterized = fetch_vql_from_api(
-            components, args.desc_api_path, desc_options,
+            components, api_url, dict(DEFAULT_DESC_OPTIONS),
             response_file=desc_file,
             literal_response_file=(None if args.desc_literal_response_file in placeholder
                                    else args.desc_literal_response_file),

@@ -1347,7 +1347,8 @@ def main():
     revision_name = args.name
     if revision_name in placeholder:
         if components:
-            revision_name = "deploy-%s" % ",".join(components)[:80]
+            # 開頭帶 stage（revision / validate / deploy），在 SM 一眼看出是哪種執行建的
+            revision_name = "%s-%s" % (args.stage, ",".join(components)[:80])
             log("未指定 revision 名稱，自動命名為：%s" % revision_name)
         else:
             fail("stage=%s 需要 --name" % args.stage)

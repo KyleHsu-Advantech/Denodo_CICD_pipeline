@@ -292,7 +292,10 @@ def parse_desc_response(payload, dev_marker="ACLDTPLTFRM-DEV", strict_count=True
     # 註解行不算變數
     variables = sorted(set(PLACEHOLDER_RE.findall(
         "\n".join(ln for ln in out_vql.splitlines() if not ln.lstrip().startswith("#")))))
-    parameterized = bool(REQUIRES_PROPS_RE.search(vql)) or bool(variables)
+    # 只有語句裡真的有 ${變數} 才需要 properties。
+    # includeProperties=yes 時 Denodo 一律加上 REQUIRES-PROPERTIES-FILE 標記，
+    # 只匯出 view（沒有 datasource / wrapper 參數）時標記仍在但沒有任何變數，不需要 properties。
+    parameterized = bool(variables)
     if kept and parameterized:
         warnings.append(
             f"VQL recreates {len(kept)} datasource(s) as parameterized elements: {', '.join(kept)}. "
